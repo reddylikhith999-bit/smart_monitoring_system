@@ -1,11 +1,11 @@
 from collections import Counter
-import tempfile
 from pathlib import Path
+import tempfile
 
 import cv2
+from PIL import Image
 import pandas as pd
 import streamlit as st
-from PIL import Image
 from ultralytics import YOLO
 
 st.set_page_config(
@@ -16,29 +16,37 @@ st.set_page_config(
 
 
 @st.cache_resource
-def load_model():
+def load_model(custom_weights_bytes: bytes | None = None):
+    if custom_weights_bytes is not None:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pt") as tmp:
+            tmp.write(custom_weights_bytes)
+            return YOLO(tmp.name), "Uploaded custom weights (.pt)"
+
     project_dir = Path(__file__).resolve().parent
-    model_path = (
+    candidate_paths = [
+        project_dir / "models" / "best.pt",
+        project_dir / "weights" / "best.pt",
         project_dir
         / "runs"
         / "detect"
         / "runs"
         / "road_safety-2"
         / "weights"
-        / "best.pt"
-    )
+        / "best.pt",
+    ]
 
-    if not model_path.exists():
-        return None
+    for path in candidate_paths:
+        if path.exists():
+            return YOLO(str(path)), f"Trained model ({path.relative_to(project_dir)})"
 
-    return YOLO(str(model_path))
+    # Fallback to pretrained YOLOv8n so the app still runs when runs/ is gitignored
+    return YOLO("yolov8n.pt"), "Default pretrained weights (yolov8n.pt)"
 
 
 def render_dashboard(counts: Counter, source_type: str, frames_analyzed: int = 1):
     """Displays KPIs, a breakdown chart/table, and a safety conclusion."""
     total_detections = sum(counts.values())
 
-    # Identify helmet/violation counts safely based on typical class naming
     no_helmet_count = sum(
         v
         for k, v in counts.items()
@@ -60,7 +68,6 @@ def render_dashboard(counts: Counter, source_type: str, frames_analyzed: int = 1
     st.divider()
     st.subheader("📊 Detection Summary")
 
-    # Top-level KPI Metrics
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Total Detections", total_detections)
     col2.metric("Unique Classes", len(counts))
@@ -86,9 +93,8 @@ def render_dashboard(counts: Counter, source_type: str, frames_analyzed: int = 1
             st.bar_chart(df.set_index("Object Class"))
         with table_col:
             st.markdown("**Detailed Breakdown**")
-            st.dataframe(df, use_container_width=True, hide_index=True)
+            st.dataframe(df, width="stretch", hide_index=True)
 
-    # Automated Safety Conclusion
     st.subheader("📝 Safety Conclusion")
     if total_detections == 0:
         st.info(
@@ -136,6 +142,10 @@ with st.sidebar:
         value=5,
         help="Process every Nth frame in videos for faster analysis.",
     )
+    uploaded_weights = st.file_uploader(
+        "Custom YOLO Weights (.pt, optional)",
+        type=["pt"],
+    )
 
 # --- Main Header ---
 st.title("🚦 Smart Road Safety Dashboard")
@@ -143,13 +153,9 @@ st.caption(
     "Upload road imagery or traffic footage to monitor compliance, object counts, and safety metrics."
 )
 
-model = load_model()
-
-if model is None:
-    st.error(
-        "Trained model not found at `runs/detect/runs/road_safety-2/weights/best.pt`"
-    )
-    st.stop()
+weights_bytes = uploaded_weights.getvalue() if uploaded_weights else None
+model, model_source = load_model(weights_bytes)
+st.caption(f"Active model: **{model_source}**")
 
 uploaded_file = st.file_uploader(
     "Upload Road Image or Video",
@@ -164,15 +170,14 @@ if uploaded_file:
         result = model.predict(image, conf=conf_threshold, verbose=False)[0]
         marked_image = cv2.cvtColor(result.plot(), cv2.COLOR_BGR2RGB)
 
-        # Side-by-side image comparison
         img_col1, img_col2 = st.columns(2)
         with img_col1:
-            st.image(image, caption="Original Image", use_container_width=True)
+            st.image(image, caption="Original Image", width="stretch")
         with img_col2:
             st.image(
                 marked_image,
                 caption="Analyzed Output",
-                use_container_width=True,
+                width="stretch",
             )
 
         detected_classes = [
@@ -213,7 +218,7 @@ if uploaded_file:
                     frame_display.image(
                         marked_frame,
                         caption=f"Live Analysis — Frame {frame_number}",
-                        use_container_width=True,
+                        width="stretch",
                     )
 
                     for box in result.boxes:
